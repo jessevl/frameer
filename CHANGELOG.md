@@ -2,6 +2,10 @@
 
 Changes that an app must act on are marked **Action**. Changes to the Go kit are marked *backend*.
 
+## 0.4.6
+
+- *backend* `jobs`: an app starts again after it was stopped while a job ran and the same work was queued once more. The newest job stands for both; before, the recovery failed on the unique index and the app did not start. A failed run gives way to the same work queued again in the same way.
+
 ## 0.4.5 - first public release
 
 - Buttons, inputs, selects, dialogs, sheets, menus, toasts, empty states and side panel parts, with keyboard and screen reader support.

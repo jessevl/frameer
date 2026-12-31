@@ -234,13 +234,30 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.cancel != nil {
 		return nil
 	}
-	if _, err := m.app.DB().NewQuery("UPDATE jobs SET state = 'pending' WHERE state = 'running'").Execute(); err != nil {
+	if err := m.recover(); err != nil {
 		return fmt.Errorf("recover running jobs: %w", err)
 	}
 	ctx, m.cancel = context.WithCancel(ctx)
 	m.wg.Add(1)
 	go m.dispatch(ctx)
 	return nil
+}
+
+// superseded is the note on a run that gave way to a newer job for the same work.
+const superseded = "superseded by a newer job"
+
+// recover puts the jobs a previous process left running back in the queue. The same work may be queued again while it
+// runs, and only one job per (type, target) can be pending: then the newest one stands for all of them, and the
+// others end, or the unique index would refuse the recovery and with it the start of the app.
+func (m *Manager) recover() error {
+	if _, err := m.app.DB().NewQuery(`UPDATE jobs SET state = 'done', error = {:note} WHERE state = 'running' AND EXISTS (
+		SELECT 1 FROM jobs o WHERE o.type = jobs.type AND o.target = jobs.target
+			AND (o.state = 'pending' OR (o.state = 'running' AND o.rowid > jobs.rowid)))`).
+		Bind(dbx.Params{"note": superseded}).Execute(); err != nil {
+		return err
+	}
+	_, err := m.app.DB().NewQuery("UPDATE jobs SET state = 'pending' WHERE state = 'running'").Execute()
+	return err
 }
 
 // Stop stops claiming jobs and waits for running handlers to return (they see their context cancelled).
@@ -423,8 +440,17 @@ func (m *Manager) finish(job Job, reg registration, runErr error) error {
 		return err
 	default:
 		retryAt := now.Add(m.backoff(job.Attempt))
-		_, err := m.app.DB().NewQuery("UPDATE jobs SET state = 'pending', error = {:err}, runAfter = {:run}, updated = {:now} WHERE id = {:id}").
+		res, err := m.app.DB().NewQuery("UPDATE OR IGNORE jobs SET state = 'pending', error = {:err}, runAfter = {:run}, updated = {:now} WHERE id = {:id}").
 			Bind(dbx.Params{"err": truncate(runErr.Error(), 2000), "run": dbTime(retryAt), "now": dbTime(now), "id": job.ID}).Execute()
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n > 0 {
+			return err
+		}
+		// The same work was queued again while this run failed: that job is the retry.
+		_, err = m.app.DB().NewQuery("UPDATE jobs SET state = 'done', error = {:note}, updated = {:now} WHERE id = {:id}").
+			Bind(dbx.Params{"note": superseded, "now": dbTime(now), "id": job.ID}).Execute()
 		return err
 	}
 }

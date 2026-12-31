@@ -1,5 +1,5 @@
 // @file jobs_test.go
-// @description Tests the job queue with fake handlers: run, dedupe, retry with backoff, give up, recover after a restart, priority and concurrency limits, the slot background jobs leave free (Config.KeepSlot, and not without it), the deadline of a run, AfterRun, EnqueueNow, the scope column and the status route.
+// @description Tests the job queue with fake handlers: run, dedupe, retry with backoff, give up, recover after a restart (also when the same work was queued again), priority and concurrency limits, the slot background jobs leave free (Config.KeepSlot, and not without it), the deadline of a run, AfterRun, EnqueueNow, the scope column and the status route.
 package jobs
 
 import (
@@ -249,6 +249,73 @@ func TestJobsLeftRunningAreRecoveredOnStart(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the recovered job never ran")
+	}
+}
+
+func TestStartSurvivesWorkThatWasQueuedAgainWhileItRan(t *testing.T) {
+	m := newManager(t, 1)
+	ctx := context.Background()
+	interrupt := func(target string) {
+		t.Helper()
+		if _, err := m.Enqueue(ctx, "work", target, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.app.DB().NewQuery("UPDATE jobs SET state = 'running', attempts = 1 WHERE state = 'pending' AND target = {:t}").Bind(dbx.Params{"t": target}).Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	interrupt("again")
+	if _, err := m.Enqueue(ctx, "work", "again", time.Time{}); err != nil { // one runs, one waits
+		t.Fatal(err)
+	}
+	interrupt("twice")
+	interrupt("twice") // two run
+	interrupt("once")
+
+	var mu sync.Mutex
+	ran := map[string]int{}
+	m.Register("work", func(_ context.Context, j Job) error {
+		mu.Lock()
+		defer mu.Unlock()
+		ran[j.Target]++
+		return nil
+	}, Options{})
+	start(t, m)
+	waitFor(t, "the queue to empty", func() bool {
+		var n int
+		_ = m.app.DB().NewQuery("SELECT COUNT(*) FROM jobs WHERE state <> 'done'").Row(&n)
+		return n == 0
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	for _, target := range []string{"again", "twice", "once"} {
+		if ran[target] != 1 {
+			t.Errorf("%s ran %d times, want once", target, ran[target])
+		}
+	}
+}
+
+func TestAFailedRunGivesWayToTheSameWorkQueuedAgain(t *testing.T) {
+	m := newManager(t, 1)
+	var calls atomic.Int32
+	m.Register("work", func(ctx context.Context, j Job) error {
+		if calls.Add(1) > 1 {
+			return nil
+		}
+		if _, err := m.Enqueue(ctx, "work", j.Target, time.Time{}); err != nil {
+			return err
+		}
+		return errors.New("boom")
+	}, Options{})
+	start(t, m)
+	_, _ = m.Enqueue(context.Background(), "work", "t", time.Time{})
+	waitFor(t, "both jobs to end", func() bool {
+		var n int
+		_ = m.app.DB().NewQuery("SELECT COUNT(*) FROM jobs WHERE state = 'done'").Row(&n)
+		return n == 2
+	})
+	if n := calls.Load(); n != 2 {
+		t.Errorf("the handler ran %d times, want 2", n)
 	}
 }
 
